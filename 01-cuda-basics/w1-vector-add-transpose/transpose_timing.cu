@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cuda_runtime.h>
-
+#include <atomic>
 #define CUDA_CHECK(call)                                                   \
   do {                                                                     \
     cudaError_t err__ = (call);                                            \
@@ -74,7 +74,7 @@ int main() {
     double c0 = nowMs();
     for (int r = 0; r < REPEAT; ++r) {
       matTransCPU(ha, hRef, row, col);
-      asm volatile("" ::: "memory");  // 编译器屏障
+      std::atomic_signal_fence(std::memory_order_seq_cst);  // 编译器屏障
     }
     double cpuMs = (nowMs() - c0) / REPEAT;
 
@@ -83,6 +83,9 @@ int main() {
     CUDA_CHECK(cudaMalloc(&db, bytes));
     dim3 block(16, 16);
     dim3 grid((col + block.x - 1) / block.x, (row + block.y - 1) / block.y);
+
+    // 初始化 GPU 结果缓冲区，提前创建页表，防止Page Fault 影响计时
+    memset(hb, 0, bytes);
 
     // ---- GPU 端到端：H2D -> kernel -> D2H ----
     CUDA_CHECK(cudaEventRecord(e0));
