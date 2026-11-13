@@ -1,0 +1,49 @@
+1. 执行模型：thread / warp / block / grid 各是什么，dim3 里 x 和 y 怎么对应行和列。
+thread:一个执行运算的线程                       
+warp: 硬件固定的 32 个线程，不是你分配的，也是 GPU 调度和执行的基本单位。32 个线程同时执行同一条指令（SIMT）。
+block: 可以自己切割的线程， 按 x 先变、y 后变的顺序线性排开，每 32 个切成一个 warp。
+所以 block (32, 8) 时，一个 warp 就是同一个 y 下的 32 个 x
+block (16, 16) 时，一个 warp 跨 2 个 y、各 16 个 x
+上限 1024 个线程，跑在一个 SM 上，block 内可以共享 shared memory
+grid:一组block，size可以自己分配
+x对应的是column，x是横向的，有几列，横向就有多少元素
+
+2. 2D 索引与边界：row/col 的算法:
+blockDim表示一个block有多少x
+col=blockIdx.x * blockDim.x + threadIdx.x
+row=blockIdx.y * blockDim.y + threadIdx.y
+为什么要 bounds check、多出来的空闲线程:
+row < matrics_rows && col < matrics_cols
+为了防止修改超过的内存
+
+3. 
+3.1 访存与带宽：coalescing、vec add 约 263 GB/s 和 T4 峰值的比例：
+一个 Warp 中的 32 个线程，如果访问连续的内存地址，GPU 就能用较少的 Memory Transactions 完成访问。
+T4 峰值带宽是320，vecadd 占了理论带宽的82%，
+
+3.2 naive transpose 为什么只有 D2D 的一半，以及 L2 超过峰值的现象:
+因为读合并，写跨步。比如float为例，读的时候一个warp可以充分利用4个sector没有浪费，但是写的时候可能一个warp需要4个甚至32个的sector(具体需要看block的x和y)
+但是D2D读写都可以合并。
+
+3.3 L2 超过峰值的现象:
+N=262144 时数据只有约 3 MB，能装进 T4 4 MB 的 L2，测到的是 L2 带宽而不是 DRAM 带宽，所以会超过 320。
+4070 的 L2 有 36 MB，所以 D2D 在 1024² 和 2048² 时冲到了 905 和 1743 GB/s。
+
+4. Host↔Device 传输：今天的结论。pageable 受 CPU 限制，pinned 受 PCIe 限制，第一次触碰会产生 page fault，以及传输开销如何决定 GPU 什么时候划算（spd(tot) 0.21）。
+如果是malloc分配的内存，当其他程序还在运行的时候，OS 可能把这一页换出到磁盘，或者挪到别的物理位置。但是GPU的访问是没有地址翻译的，根据物理地址访问。
+所以会先到一个中转站，让GPU来读取。
+如果用cudaMallocHost，OS就不会把页换掉，就不需要这个中转站了。
+	                            T4 (Gen3).    	   4070 (Gen4)	        瓶颈
+pinned H2D / D2H	          12.4 / 13.1	     21.5 / 15.8	        PCIe
+pageable（页已触碰）.        	~4	                    ~13	            CPU staging memcpy
+pageable 首次写入（D2H first）	~1.26	                ~4.3	 page fault（约 2.2 µs / 0.65 µs 每页）
+
+5. Benchmark 陷阱：warmup、cudaEvent、asm volatile barrier、malloc + memset(0) → calloc、Windows 上约 4% 的抖动。
+warmup：第一次 launch 有建立 context 等一次性开销
+用 cudaEvent 计时：kernel 是异步的，CPU 计时器会量错
+asm volatile barrier：防止编译器删掉被测的 CPU 循环
+malloc + memset(0) → calloc：副作用被优化掉了 (malloc + memset(0)缺页错误发生在计时前)
+区分 first 和 steady state，看抖动幅度（Windows 约 4%），有效数字别超过噪声
+
+
+6. 留到 Week 2 的问题：shared memory tiling 怎么修好 transpose。
