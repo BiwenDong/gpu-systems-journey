@@ -26,22 +26,29 @@ double nowMs() {
     ).count();
 }
 
-template<int PAD>
+template<int PAD, int BLOCK_ROWS=8>
 __global__ void transpose_tiled(const float* in, float* out, int rows, int cols)
 {
     __shared__ float tile[TILE][TILE+PAD];
 
-    int x = blockIdx.x*TILE+threadIdx.x;
-    int y = blockIdx.y*TILE+threadIdx.y;
-    if (x<cols&&y<rows)
-        tile[threadIdx.y][threadIdx.x] = in[y*cols+x];
+    #pragma unroll
+    for(int i=0;i<TILE;i+=BLOCK_ROWS){
+        int x = blockIdx.x*TILE+threadIdx.x;
+        int y = blockIdx.y*TILE+threadIdx.y+i;
+        if (x<cols&&y<rows)
+            tile[threadIdx.y+i][threadIdx.x] = in[y*cols+x];
+    }
 
     __syncthreads();
 
-    x = blockIdx.y*TILE+threadIdx.x;
-    y = blockIdx.x*TILE+threadIdx.y;
-    if (x<rows&& y<cols)
-        out[y*rows+x] = tile[threadIdx.x][threadIdx.y];
+    #pragma unroll
+    for(int i=0;i<TILE;i+=BLOCK_ROWS){
+        int x = blockIdx.y*TILE+threadIdx.x;
+        int y = blockIdx.x*TILE+threadIdx.y+i;
+        if (x<rows&&y<cols)
+            out[y*rows+x] = tile[threadIdx.x][threadIdx.y+i];
+    }
+    
 }
 
 __global__ void transpose_naive(const float* in, float* out, int rows, int cols)
@@ -86,6 +93,9 @@ float time_kernel(TransposeKernel k, dim3 grid, dim3 block,
     float kAvgMs = kTotMs / repeat;
     CUDA_CHECK(cudaEventDestroy(e0));
     CUDA_CHECK(cudaEventDestroy(e1));
+
+    CUDA_CHECK(cudaEventDestroy(w0));
+    CUDA_CHECK(cudaEventDestroy(w1));
     return kAvgMs;
 }
 
@@ -129,18 +139,12 @@ int main(){
         << "Tile_ms,Tile_Padding_ms,Naive_ms,"
         << "Tile_GBps,Tile_Padding_GBps,Naive_GBps,"
         << "Mismatch_Tile,Mismatch_Padding,Mismatch_Naive,"
-        << "D2D_Copy_ms,CPU_ms\n";
+        << "D2D_Copy_GBps,CPU_ms\n";
     int sizes[][2] = {{1000, 777}, {1024, 1024}, {2048, 2048}, {4096, 4096}, {8192, 8192}};
 
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("Device: %s, SMs: %d\n", prop.name, prop.multiProcessorCount);
-
-    cudaEvent_t e0, e1, e2, e3;
-    CUDA_CHECK(cudaEventCreate(&e0));
-    CUDA_CHECK(cudaEventCreate(&e1));
-    CUDA_CHECK(cudaEventCreate(&e2));
-    CUDA_CHECK(cudaEventCreate(&e3));
  
     for (int s = 0; s < 5; s++) {
         int rows = sizes[s][0];
@@ -160,8 +164,9 @@ int main(){
         }
         CUDA_CHECK(cudaMemcpy(d_a, h_a, bytes, cudaMemcpyHostToDevice));
 
-        dim3 block(TILE, TILE);
-        dim3 grid((cols+TILE-1)/TILE, (rows+TILE-1)/TILE);
+        dim3 block(32, 8);
+        dim3 gridTile ((cols + TILE - 1) / TILE, (rows + TILE - 1) / TILE);
+        dim3 gridNaive((cols + 32 - 1) / 32,     (rows + 8 - 1) / 8);
 
         matTransCPU(h_a, h_Ref, rows, cols);
         double c0 = nowMs();
@@ -171,15 +176,15 @@ int main(){
         }
         double cpuMs = (nowMs() - c0) / 20;
         CUDA_CHECK(cudaMemset(d_b, 0xFF, bytes));
-        float t0 = time_kernel(transpose_tiled<0>, grid, block, d_a, d_b, rows, cols, 20);
+        float t0 = time_kernel(transpose_tiled<0, 8>, gridTile, block, d_a, d_b, rows, cols, 20);
         CUDA_CHECK(cudaMemcpy(h_b, d_b, bytes, cudaMemcpyDeviceToHost));
         int errors_t0 = count_mismatch(h_b, h_Ref, rows * cols);
         CUDA_CHECK(cudaMemset(d_b, 0xFF, bytes));
-        float t1 = time_kernel(transpose_tiled<1>, grid, block, d_a, d_b, rows, cols, 20);
+        float t1 = time_kernel(transpose_tiled<1, 8>, gridTile, block, d_a, d_b, rows, cols, 20);
         CUDA_CHECK(cudaMemcpy(h_b, d_b, bytes, cudaMemcpyDeviceToHost));
         int errors_t1 = count_mismatch(h_b, h_Ref, rows * cols);
         CUDA_CHECK(cudaMemset(d_b, 0xFF, bytes));
-        float t2 = time_kernel(transpose_naive, grid, block, d_a, d_b, rows, cols, 20);
+        float t2 = time_kernel(transpose_naive, gridNaive, block, d_a, d_b, rows, cols, 20);
         CUDA_CHECK(cudaMemcpy(h_b, d_b, bytes, cudaMemcpyDeviceToHost));
         int errors_t2 = count_mismatch(h_b, h_Ref, rows * cols);
 
@@ -200,6 +205,7 @@ int main(){
         );
 
         printf("D2D copy time: %f ms\n", d2d_time);
+        printf("D2D copy bandwidth: %.2f GB/s\n", 2.0 * bytes / (d2d_time * 1e-3) / 1e9);
         printf("CPU time: %f ms\n\n", cpuMs);
 
         // Write CSV
@@ -207,18 +213,12 @@ int main(){
             << t0 << "," << t1 << "," << t2 << ","
             << Gbps0 << "," << Gbps1 << "," << Gbps2 << ","
             << errors_t0 << "," << errors_t1 << "," << errors_t2 << ","
-            << d2d_time << "," << cpuMs << "\n";
+            << 2.0 * bytes / (d2d_time * 1e-3) / 1e9 << ","  << cpuMs << "\n";
 
         CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
         free(h_a); free(h_b); free(h_Ref);
 
     }
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaEventDestroy(e2);
-    cudaEventDestroy(e3);
-
     csv.close();
 
     return 0;
